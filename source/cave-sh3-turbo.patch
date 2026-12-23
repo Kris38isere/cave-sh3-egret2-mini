@@ -123,16 +123,31 @@ index 891695e..f957475 100644
  /* the total number of cycles run */
  UINT32 sh3_total_cycles_lo(void);
 diff --git a/src/cpu/sh3/sh3jit.c b/src/cpu/sh3/sh3jit.c
-index 00fa91f..13f3f0f 100644
+index 00fa91f..84a09cc 100644
 --- a/src/cpu/sh3/sh3jit.c
 +++ b/src/cpu/sh3/sh3jit.c
-@@ -46,15 +46,17 @@
+@@ -43,18 +43,33 @@
+ #include <stddef.h>
+ #include <stdlib.h>
+ 
++#ifdef SH3_TURBO
++#define JIT_TABLE_BITS		21				/* 4 MB of code without two blocks in a slot */
++#else
  #define JIT_TABLE_BITS		19
++#endif
  #define JIT_TABLE_SIZE		(1 << JIT_TABLE_BITS)
++#ifdef SH3_TURBO
++#define JIT_MAX_BLOCK		32				/* instructions: a block starts at each entry, less is repeated */
++#else
  #define JIT_MAX_BLOCK		64				/* instructions */
 -#define JIT_MAX_STUBS		(JIT_MAX_BLOCK * 4)
++#endif
 +#define JIT_MAX_STUBS		(JIT_MAX_BLOCK * 8)
++#ifdef SH3_TURBO
++#define JIT_CODE_BUDGET		(64 * 1024 * 1024)
++#else
  #define JIT_CODE_BUDGET		(32 * 1024 * 1024)
++#endif
  
  struct jit_block
  {
@@ -141,11 +156,12 @@ index 00fa91f..13f3f0f 100644
  	UINT32		pc;				/* address of the first instruction */
  	UINT16		len;			/* instructions in the block, 0 = not translatable */
  	UINT8		valid;
++	UINT8		size;			/* of the code, in units of 128 bytes */
 +	UINT32		spare[(sizeof(void *) - 4) / 2];	/* a size of 16 or 32 */
  };
  
  typedef sljit_u32 (SLJIT_FUNC *jit_func)(void);
-@@ -66,7 +68,11 @@ static size_t jit_code_bytes;
+@@ -66,7 +81,11 @@ static size_t jit_code_bytes;
  static int jit_nomem_logged;
  
  /* set by the helpers: leave the block after this instruction */
@@ -157,15 +173,30 @@ index 00fa91f..13f3f0f 100644
  
  static void jit_flush(void)
  {
-@@ -79,6 +85,7 @@ static void jit_flush(void)
+@@ -76,9 +95,14 @@ static void jit_flush(void)
+ 		return;
+ 	for (i = 0; i < JIT_TABLE_SIZE; i++)
+ 	{
++		/* the pages of the table never used stay unallocated */
++		if (!jit_table[i].valid && !jit_table[i].code)
++			continue;
  		if (jit_table[i].code)
  			sljit_free_code(jit_table[i].code, NULL);
  		jit_table[i].code = NULL;
++		jit_table[i].size = 0;
 +		jit_table[i].link = NULL;
  		jit_table[i].valid = 0;
  	}
  	if (jit_codemap)
-@@ -187,6 +194,10 @@ static int jit_kind(UINT16 op)
+@@ -86,6 +110,7 @@ static void jit_flush(void)
+ 	jit_code_present = 0;
+ 	jit_flush_pending = 0;
+ 	jit_code_bytes = 0;
++	PROF_COUNT(cv1k_prof_flush);
+ 	jit_flushes++;
+ }
+ 
+@@ -187,6 +212,10 @@ static int jit_kind(UINT16 op)
  			}
  
  		case 3:
@@ -176,7 +207,7 @@ index 00fa91f..13f3f0f 100644
  			switch (op & 15)
  			{
  				case 4: case 5: case 10: case 11: case 13: case 14: case 15:
-@@ -196,6 +207,12 @@ static int jit_kind(UINT16 op)
+@@ -196,6 +225,12 @@ static int jit_kind(UINT16 op)
  			}
  
  		case 4:
@@ -189,7 +220,7 @@ index 00fa91f..13f3f0f 100644
  			switch (op & 0xff)
  			{
  				case 0x0c: case 0x1c: case 0x2c: case 0x3c: case 0x4c: case 0x5c: case 0x6c: case 0x7c:
-@@ -318,21 +335,49 @@ static int jit_extra_cycles(UINT16 op)
+@@ -318,21 +353,49 @@ static int jit_extra_cycles(UINT16 op)
  ***************************************************************************/
  
  #define JMEM(off)		SLJIT_MEM1(SLJIT_S0), (sljit_sw)(off)
@@ -248,7 +279,7 @@ index 00fa91f..13f3f0f 100644
  	STUB_STOP			/* after an instruction: the interpreter's interrupt check, its loop cycle, return */
  };
  
-@@ -358,10 +403,107 @@ struct jit_ctx
+@@ -358,10 +421,107 @@ struct jit_ctx
  	struct jit_stub stub[JIT_MAX_STUBS];
  	int		nstubs;
  	int		overflow;
@@ -356,7 +387,7 @@ index 00fa91f..13f3f0f 100644
  static struct jit_stub *jit_new_stub(struct jit_ctx *ctx, struct sljit_jump *jump, int type, UINT32 pc, UINT32 ppc)
  {
  	struct jit_stub *s;
-@@ -394,18 +536,35 @@ static void jit_sync(struct jit_ctx *ctx)
+@@ -394,18 +554,35 @@ static void jit_sync(struct jit_ctx *ctx)
  static void jit_time_check(struct jit_ctx *ctx, UINT32 pc, UINT32 ppc, int pc_in_s1)
  {
  	struct jit_stub *s;
@@ -392,7 +423,7 @@ index 00fa91f..13f3f0f 100644
  }
  
  /* T = a compare of two operands */
-@@ -422,48 +581,82 @@ static void jit_t_from_r1(struct sljit_compiler *C)
+@@ -422,48 +599,82 @@ static void jit_t_from_r1(struct sljit_compiler *C)
  {
  	sljit_emit_op2(C, SLJIT_AND32, SLJIT_R2, 0, JSRREG, SLJIT_IMM, ~SR_T);
  	sljit_emit_op2(C, SLJIT_OR32, JSRREG, SLJIT_R2, 0, SLJIT_R1, 0);
@@ -479,7 +510,7 @@ index 00fa91f..13f3f0f 100644
  /* PC-relative loads: no bus timing */
  static sljit_u32 SLJIT_FUNC jit_rw_notime(sljit_u32 a)
  {
-@@ -482,6 +675,8 @@ static sljit_u32 SLJIT_FUNC jit_rl_notime(sljit_u32 a)
+@@ -482,6 +693,8 @@ static sljit_u32 SLJIT_FUNC jit_rl_notime(sljit_u32 a)
  /* the interpreter runs one instruction */
  static void SLJIT_FUNC jit_step(sljit_u32 op)
  {
@@ -488,7 +519,7 @@ index 00fa91f..13f3f0f 100644
  	execute_one((UINT16)op);
  	jit_stop = sh3.test_irq | jit_flush_pending;
  }
-@@ -581,6 +776,49 @@ static void jit_dyn_shift(struct sljit_compiler *C, int m, int n, int arith)
+@@ -581,6 +794,49 @@ static void jit_dyn_shift(struct sljit_compiler *C, int m, int n, int arith)
  	sljit_set_label(done2, sljit_emit_label(C));
  }
  
@@ -538,7 +569,7 @@ index 00fa91f..13f3f0f 100644
  /* a native instruction (JK_NATIVE); returns 1 if it called the interpreter */
  static int jit_emit_native(struct jit_ctx *ctx, UINT16 op, UINT32 addr)
  {
-@@ -649,6 +887,9 @@ static int jit_emit_native(struct jit_ctx *ctx, UINT16 op, UINT32 addr)
+@@ -649,6 +905,9 @@ static int jit_emit_native(struct jit_ctx *ctx, UINT16 op, UINT32 addr)
  				case 0: jit_cmp_t(C, SLJIT_EQUAL, JR(n), JR(m)); return 0;
  				case 2: jit_cmp_t(C, SLJIT_GREATER_EQUAL, JR(n), JR(m)); return 0;
  				case 3: jit_cmp_t(C, SLJIT_SIG_GREATER_EQUAL, JR(n), JR(m)); return 0;
@@ -548,7 +579,7 @@ index 00fa91f..13f3f0f 100644
  				case 6: jit_cmp_t(C, SLJIT_GREATER, JR(n), JR(m)); return 0;
  				case 7: jit_cmp_t(C, SLJIT_SIG_GREATER, JR(n), JR(m)); return 0;
  				case 8: sljit_emit_op2(C, SLJIT_SUB32, JR(n), JR(n), JR(m)); return 0;
-@@ -785,6 +1026,159 @@ static int jit_emit_native(struct jit_ctx *ctx, UINT16 op, UINT32 addr)
+@@ -785,6 +1044,159 @@ static int jit_emit_native(struct jit_ctx *ctx, UINT16 op, UINT32 addr)
  	}
  }
  
@@ -708,7 +739,7 @@ index 00fa91f..13f3f0f 100644
  /* a load (JK_LOAD): R0 = the address, the call, the register */
  static void jit_emit_load(struct jit_ctx *ctx, UINT16 op, UINT32 addr)
  {
-@@ -793,13 +1187,21 @@ static void jit_emit_load(struct jit_ctx *ctx, UINT16 op, UINT32 addr)
+@@ -793,13 +1205,21 @@ static void jit_emit_load(struct jit_ctx *ctx, UINT16 op, UINT32 addr)
  	UINT32 d = op & 0x0f, i = op & 0xff;
  	int size = 4, dst = n, postinc = 0;
  
@@ -730,7 +761,7 @@ index 00fa91f..13f3f0f 100644
  		case 5:																			/* MOV.L @(disp,Rm),Rn */
  			sljit_emit_op2(C, SLJIT_ADD32, SLJIT_R0, 0, JR(m), SLJIT_IMM, d * 4);
  			break;
-@@ -819,6 +1221,10 @@ static void jit_emit_load(struct jit_ctx *ctx, UINT16 op, UINT32 addr)
+@@ -819,6 +1239,10 @@ static void jit_emit_load(struct jit_ctx *ctx, UINT16 op, UINT32 addr)
  			sljit_emit_op2(C, SLJIT_ADD32, SLJIT_R0, 0, JGBR, SLJIT_IMM, i * size);
  			break;
  	}
@@ -741,7 +772,7 @@ index 00fa91f..13f3f0f 100644
  	jit_call_load(ctx, size);
  	sljit_emit_op1(C, SLJIT_MOV32, JR(dst), SLJIT_R0, 0);
  	if (postinc)
-@@ -833,7 +1239,9 @@ static void jit_emit_store(struct jit_ctx *ctx, UINT16 op, UINT32 addr)
+@@ -833,7 +1257,9 @@ static void jit_emit_store(struct jit_ctx *ctx, UINT16 op, UINT32 addr)
  	UINT32 d = op & 0x0f, i = op & 0xff;
  	int size = 4;
  
@@ -751,7 +782,7 @@ index 00fa91f..13f3f0f 100644
  	switch (op >> 12)
  	{
  		case 0:																			/* MOV.x Rm,@(R0,Rn) */
-@@ -845,6 +1253,11 @@ static void jit_emit_store(struct jit_ctx *ctx, UINT16 op, UINT32 addr)
+@@ -845,6 +1271,11 @@ static void jit_emit_store(struct jit_ctx *ctx, UINT16 op, UINT32 addr)
  			sljit_emit_op1(C, SLJIT_MOV32, SLJIT_R1, 0, JR(m));
  			sljit_emit_op2(C, SLJIT_ADD32, SLJIT_R0, 0, JR(n), SLJIT_IMM, d * 4);
  			break;
@@ -763,7 +794,7 @@ index 00fa91f..13f3f0f 100644
  		case 2:
  			size = (op & 3) == 0 ? 1 : (op & 3) == 1 ? 2 : 4;
  			sljit_emit_op1(C, SLJIT_MOV32, SLJIT_R1, 0, JR(m));
-@@ -868,16 +1281,33 @@ static void jit_emit_store(struct jit_ctx *ctx, UINT16 op, UINT32 addr)
+@@ -868,16 +1299,33 @@ static void jit_emit_store(struct jit_ctx *ctx, UINT16 op, UINT32 addr)
  			sljit_emit_op2(C, SLJIT_ADD32, SLJIT_R0, 0, JGBR, SLJIT_IMM, i * size);
  			break;
  	}
@@ -797,7 +828,7 @@ index 00fa91f..13f3f0f 100644
  /* one instruction that is not a branch; returns 1 if it called the interpreter */
  static int jit_emit_body(struct jit_ctx *ctx, UINT16 op, UINT32 addr)
  {
-@@ -892,10 +1322,10 @@ static int jit_emit_body(struct jit_ctx *ctx, UINT16 op, UINT32 addr)
+@@ -892,10 +1340,10 @@ static int jit_emit_body(struct jit_ctx *ctx, UINT16 op, UINT32 addr)
  		}
  		case JK_LOAD:
  			jit_emit_load(ctx, op, addr);
@@ -810,7 +841,7 @@ index 00fa91f..13f3f0f 100644
  		case JK_HELPER:
  			jit_emit_helper(ctx, op, addr);
  			return 1;
-@@ -931,7 +1361,7 @@ static void jit_goto(struct jit_ctx *ctx, UINT32 target, UINT32 ppc)
+@@ -931,7 +1379,7 @@ static void jit_goto(struct jit_ctx *ctx, UINT32 target, UINT32 ppc)
  	}
  	/* leave for it */
  	{
@@ -819,7 +850,7 @@ index 00fa91f..13f3f0f 100644
  		(void)s;
  	}
  }
-@@ -945,6 +1375,12 @@ static void jit_emit_delayed(struct jit_ctx *ctx, UINT32 addr, UINT16 slot, UINT
+@@ -945,6 +1393,12 @@ static void jit_emit_delayed(struct jit_ctx *ctx, UINT32 addr, UINT16 slot, UINT
  	int called;
  
  	ctx->pending += 1;								/* the branch's own cycle */
@@ -832,7 +863,7 @@ index 00fa91f..13f3f0f 100644
  	called = jit_emit_body(ctx, slot, saddr);
  	ctx->pending += 1;								/* the delay slot */
  	if (called)
-@@ -961,7 +1397,7 @@ static void jit_emit_delayed(struct jit_ctx *ctx, UINT32 addr, UINT16 slot, UINT
+@@ -961,7 +1415,7 @@ static void jit_emit_delayed(struct jit_ctx *ctx, UINT32 addr, UINT16 slot, UINT
  	{
  		struct jit_stub *s;
  		jit_time_check(ctx, 0, saddr, 1);
@@ -841,7 +872,7 @@ index 00fa91f..13f3f0f 100644
  		if (s)
  			s->pc_in_s1 = 1;
  	}
-@@ -970,7 +1406,7 @@ static void jit_emit_delayed(struct jit_ctx *ctx, UINT32 addr, UINT16 slot, UINT
+@@ -970,7 +1424,7 @@ static void jit_emit_delayed(struct jit_ctx *ctx, UINT32 addr, UINT16 slot, UINT
  }
  
  /* a branch at index k (and its slot); returns the instructions used */
@@ -850,7 +881,7 @@ index 00fa91f..13f3f0f 100644
  {
  	struct sljit_compiler *C = ctx->C;
  	int n = (op >> 8) & 15;
-@@ -983,7 +1419,10 @@ static void jit_emit_branch(struct jit_ctx *ctx, UINT16 op, UINT16 slot, UINT32
+@@ -983,7 +1437,10 @@ static void jit_emit_branch(struct jit_ctx *ctx, UINT16 op, UINT16 slot, UINT32
  		struct sljit_jump *skip;
  		int bt = ((op >> 8) & 15) == 9;
  		target = addr + 4 + (INT32)(INT8)(op & 0xff) * 2;
@@ -862,7 +893,7 @@ index 00fa91f..13f3f0f 100644
  		skip = sljit_emit_jump(C, bt ? SLJIT_ZERO : SLJIT_NOT_ZERO);
  		{
  			int save = ctx->pending;
-@@ -1003,7 +1442,10 @@ static void jit_emit_branch(struct jit_ctx *ctx, UINT16 op, UINT16 slot, UINT32
+@@ -1003,7 +1460,10 @@ static void jit_emit_branch(struct jit_ctx *ctx, UINT16 op, UINT16 slot, UINT32
  		struct sljit_jump *skip;
  		int bt = ((op >> 8) & 15) == 13;
  		target = addr + 4 + (INT32)(INT8)(op & 0xff) * 2;
@@ -874,7 +905,7 @@ index 00fa91f..13f3f0f 100644
  		skip = sljit_emit_jump(C, bt ? SLJIT_ZERO : SLJIT_NOT_ZERO);
  		{
  			int save = ctx->pending;
-@@ -1067,6 +1509,9 @@ static void jit_compile(struct jit_block *block, UINT32 pc)
+@@ -1067,6 +1527,9 @@ static void jit_compile(struct jit_block *block, UINT32 pc)
  	static UINT8 isbranch[JIT_MAX_BLOCK + 2];
  	sh3_fastram *region;
  	struct sljit_compiler *C;
@@ -884,7 +915,7 @@ index 00fa91f..13f3f0f 100644
  	UINT32 count = 0, maxcount, i, a;
  	int ends = 0;
  
-@@ -1074,6 +1519,7 @@ static void jit_compile(struct jit_block *block, UINT32 pc)
+@@ -1074,6 +1537,7 @@ static void jit_compile(struct jit_block *block, UINT32 pc)
  	block->len = 0;
  	block->valid = 1;
  	block->code = NULL;
@@ -892,7 +923,7 @@ index 00fa91f..13f3f0f 100644
  
  	a = pc & AM;
  	if ((pc & 1) || pc >= 0xe0000000)
-@@ -1154,23 +1600,58 @@ static void jit_compile(struct jit_block *block, UINT32 pc)
+@@ -1154,23 +1618,58 @@ static void jit_compile(struct jit_block *block, UINT32 pc)
  	ctx.nfwd = 0;
  	ctx.nstubs = 0;
  	ctx.overflow = 0;
@@ -953,7 +984,7 @@ index 00fa91f..13f3f0f 100644
  			if (jit_kind(op) == JK_BDELAY)
  			{
  				i++;
-@@ -1191,12 +1672,24 @@ static void jit_compile(struct jit_block *block, UINT32 pc)
+@@ -1191,12 +1690,24 @@ static void jit_compile(struct jit_block *block, UINT32 pc)
  	if (!ends)
  	{
  		UINT32 addr = pc + count * 2;
@@ -978,7 +1009,7 @@ index 00fa91f..13f3f0f 100644
  	/* jumps inside the block */
  	for (i = 0; i < (UINT32)ctx.nfwd; i++)
  		sljit_set_label(ctx.fwd[i].jump, ctx.label[ctx.fwd[i].index]);
-@@ -1208,6 +1701,33 @@ static void jit_compile(struct jit_block *block, UINT32 pc)
+@@ -1208,6 +1719,33 @@ static void jit_compile(struct jit_block *block, UINT32 pc)
  		sljit_set_label(s->jump, sljit_emit_label(C));
  		if (s->cycles)
  			sljit_emit_op2(C, SLJIT_SUB32, JICOUNT, JICOUNT, SLJIT_IMM, s->cycles);
@@ -1012,28 +1043,41 @@ index 00fa91f..13f3f0f 100644
  		if (s->pc_in_s1)
  			sljit_emit_op1(C, SLJIT_MOV32, JPC, SLJIT_S1, 0);
  		else
-@@ -1244,6 +1764,12 @@ static void jit_compile(struct jit_block *block, UINT32 pc)
+@@ -1244,8 +1782,21 @@ static void jit_compile(struct jit_block *block, UINT32 pc)
  		}
  	}
  	block->code = sljit_generate_code(C, 0, NULL);
 +#ifdef SH3_TURBO
 +	/* the table's size is used as a shift above */
 +	{ typedef char block_size[(sizeof(struct jit_block) == 16 || sizeof(struct jit_block) == 32) ? 1 : -1]; }
-+	if (block->code)
+ 	if (block->code)
+-		jit_code_bytes += sljit_get_generated_code_size(C);
 +		block->link = (void *)sljit_get_label_addr(entry);
 +#endif
- 	if (block->code)
- 		jit_code_bytes += sljit_get_generated_code_size(C);
++	if (block->code)
++	{
++		const size_t units = (sljit_get_generated_code_size(C) + 127) / 128;
++		block->size = units < 255 ? units : 255;
++		jit_code_bytes += block->size * 128;
++#ifdef CV1K_PROFILE
++		cv1k_prof_code = jit_code_bytes / 1024;
++#endif
++	}
  	sljit_free_compiler(C);
-@@ -1278,6 +1804,7 @@ static INLINE struct jit_block *jit_lookup(UINT32 pc)
+ 	if (!block->code)
+ 	{
+@@ -1277,7 +1828,10 @@ static INLINE struct jit_block *jit_lookup(UINT32 pc)
+ 		if (block->code)
  		{
  			sljit_free_code(block->code, NULL);
++			jit_code_bytes -= block->size * 128;
++			block->size = 0;
  			block->code = NULL;
 +			block->link = NULL;
  		}
  		jit_compile(block, pc);
  	}
-@@ -1297,6 +1824,7 @@ static INLINE int jit_run(void)
+@@ -1297,6 +1851,7 @@ static INLINE int jit_run(void)
  	if (!block)
  		return 0;
  	jit_stop = 0;
@@ -1077,7 +1121,7 @@ index a02f319..359f008 100644
  WRITE32_HANDLER( cv1k_blitter_w );
 diff --git a/src/includes/cv1kprof.h b/src/includes/cv1kprof.h
 new file mode 100644
-index 0000000..d8aef81
+index 0000000..8d1c0ff
 --- /dev/null
 +++ b/src/includes/cv1kprof.h
 @@ -0,0 +1,25 @@
@@ -1089,7 +1133,7 @@ index 0000000..d8aef81
 +#include <time.h>
 +enum { PROF_CPU, PROF_LIST, PROF_WAIT, PROF_SOUND, PROF_VIDEO, PROF_N };
 +extern unsigned int cv1k_prof_ns[PROF_N];
-+extern unsigned int cv1k_prof_slow_r, cv1k_prof_slow_w, cv1k_prof_step, cv1k_prof_blocks, cv1k_prof_compiled, cv1k_prof_interp, cv1k_prof_poll, cv1k_prof_skip, cv1k_prof_direct;
++extern unsigned int cv1k_prof_slow_r, cv1k_prof_slow_w, cv1k_prof_step, cv1k_prof_blocks, cv1k_prof_compiled, cv1k_prof_interp, cv1k_prof_poll, cv1k_prof_skip, cv1k_prof_direct, cv1k_prof_code, cv1k_prof_flush;
 +extern unsigned int cv1k_prof_op[0x10000 >> 4], cv1k_prof_area[9], cv1k_prof_low[0x1000];
 +static INLINE unsigned int prof_now(void)
 +{
@@ -1131,8 +1175,246 @@ index 5e27f3f..be934bf 100644
  
  	/* disable automatic savestate loading */
  	if (!frame_run_since_load)
+diff --git a/src/sndhrdw/segadsb.c b/src/sndhrdw/segadsb.c
+index 582b208..063f112 100644
+--- a/src/sndhrdw/segadsb.c
++++ b/src/sndhrdw/segadsb.c
+@@ -342,7 +342,11 @@ void segadsb_init( int type, int cpu )
+ 	state_save_register_int( "segadsb", 0, "audio_pos", &audio_pos );
+ 	state_save_register_int( "segadsb", 0, "audio_avail", &audio_avail );
+ 	state_save_register_int( "segadsb", 0, "command", &dsb2_command );
++#ifdef MPEG_AUDIO_FLOAT
++	state_save_register_float( "segadsb", 0, "synth", &dsb_decoder->audio_buffer[ 0 ][ 0 ], 2 * 32 * 32 );
++#else
+ 	state_save_register_double( "segadsb", 0, "synth", &dsb_decoder->audio_buffer[ 0 ][ 0 ], 2 * 32 * 32 );
++#endif
+ 	state_save_register_int( "segadsb", 0, "synth_pos0", &dsb_decoder->audio_buffer_pos[ 0 ] );
+ 	state_save_register_int( "segadsb", 0, "synth_pos1", &dsb_decoder->audio_buffer_pos[ 1 ] );
+ }
+diff --git a/src/sound/mpeg_audio.c b/src/sound/mpeg_audio.c
+index 615d018..f588150 100644
+--- a/src/sound/mpeg_audio.c
++++ b/src/sound/mpeg_audio.c
+@@ -19,10 +19,10 @@
+ struct mpeg_band_info
+ {
+ 	int modulo;
+-	double s1;
++	mpeg_real s1;
+ 	int bits, cube_bits;
+ 	int s4, s5;
+-	double range, s7, scale, offset;
++	mpeg_real range, s7, scale, offset;
+ };
+ 
+ static const int s_sample_rates[8] = { 44100, 48000, 32000, 0, 22050, 24000, 16000, 0 };
+@@ -248,7 +248,7 @@ static const struct mpeg_band_info s_band_infos[18] = {
+ 	{ 0xffff, 98.01, 16, 48, 0,  0, 1-1.0/65536, -1.0/65536,   1/(1-1.0/65536), 1.0/32768 },
+ };
+ 
+-static const double s_scalefactors[64] = {
++static const mpeg_real s_scalefactors[64] = {
+ 	2.00000000000000, 1.58740105196820, 1.25992104989487, 1.00000000000000,
+ 	0.79370052598410, 0.62996052494744, 0.50000000000000, 0.39685026299205,
+ 	0.31498026247372, 0.25000000000000, 0.19842513149602, 0.15749013123686,
+@@ -267,7 +267,7 @@ static const double s_scalefactors[64] = {
+ 	0.00000190734863, 0.00000151386361, 0.00000120155435, 0.00000000000000
+ };
+ 
+-static const double s_synthesis_filter[512] = {
++static const mpeg_real s_synthesis_filter[512] = {
+ 	+0.000000000, -0.000015259, -0.000015259, -0.000015259, -0.000015259, -0.000015259, -0.000015259, -0.000030518,
+ 	-0.000030518, -0.000030518, -0.000030518, -0.000045776, -0.000045776, -0.000061035, -0.000061035, -0.000076294,
+ 	-0.000076294, -0.000091553, -0.000106812, -0.000106812, -0.000122070, -0.000137329, -0.000152588, -0.000167847,
+@@ -479,28 +479,84 @@ static void read_data_layer1( struct mpeg_audio *m )
+ 				m->amp_values[ chan ][ 0 ][ band ] = s_scalefactors[ gb( m, 6 ) ];
+ }
+ 
+-static double read_layer1_sample( struct mpeg_audio *m, int allocation )
++static mpeg_real read_layer1_sample( struct mpeg_audio *m, int allocation )
+ {
+ 	int bits = allocation + 1;
+ 	int val = gb( m, bits );
+-	return (double)( 2 * val - ( 1 << bits ) + 2 ) / ( ( 1 << bits ) - 1 );
++	return (mpeg_real)( 2 * val - ( 1 << bits ) + 2 ) / ( ( 1 << bits ) - 1 );
+ }
+ 
+-static void idct32( struct mpeg_audio *m, const double *input, double *output )
++#ifdef MPEG_AUDIO_FLOAT
++/* four floats at a time (vectors of GCC and clang) */
++typedef float mpeg_v4 __attribute__((vector_size(16)));
++
++static mpeg_v4 v4_load( const float *p )
++{
++	mpeg_v4 v;
++	memcpy( &v, p, sizeof( v ) );
++	return v;
++}
++
++static mpeg_v4 v4_reverse( mpeg_v4 v )
++{
++	return __builtin_shufflevector( v, v, 3, 2, 1, 0 );
++}
++#endif
++
++static void idct32( struct mpeg_audio *m, const mpeg_real *input, mpeg_real *output )
+ {
+ 	int i, j;
++#ifdef MPEG_AUDIO_FLOAT
++	/* cos( i * ( 2 * ( 31 - j ) + 1 ) * pi / 64 ) is the one of j, negated for odd i */
++	mpeg_real sum[ 16 ], diff[ 16 ];
++	for( j = 0; j < 16; j++ )
++	{
++		sum[ j ] = input[ j ] + input[ 31 - j ];
++		diff[ j ] = input[ j ] - input[ 31 - j ];
++	}
+ 	for( i = 0; i < 32; i++ )
+ 	{
+-		double s = 0;
++		const mpeg_real *in = ( i & 1 ) ? diff : sum, *c = m->cos_cache[ i ];
++		mpeg_v4 a = v4_load( in ) * v4_load( c ), b = v4_load( in + 4 ) * v4_load( c + 4 );
++		a += v4_load( in + 8 ) * v4_load( c + 8 );
++		b += v4_load( in + 12 ) * v4_load( c + 12 );
++		a += b;
++		output[ i ] = ( a[ 0 ] + a[ 1 ] ) + ( a[ 2 ] + a[ 3 ] );
++	}
++	return;
++#endif
++	for( i = 0; i < 32; i++ )
++	{
++		mpeg_real s = 0;
+ 		for( j = 0; j < 32; j++ )
+ 			s += input[ j ] * m->cos_cache[ i ][ j ];
+ 		output[ i ] = s;
+ 	}
+ }
+ 
+-static void resynthesis( const double *input, double *output )
++static void resynthesis( const mpeg_real *input, mpeg_real *output )
+ {
+ 	int i, j;
++#ifdef MPEG_AUDIO_FLOAT
++	for( i = 0; i < 16; i += 4 )
++	{
++		mpeg_v4 lo = { 0, 0, 0, 0 }, hi = { 0, 0, 0, 0 };
++		for( j = 0; j < 64*8; j += 64 )
++		{
++			const float *f = s_synthesis_filter + i + j, *in = input + j;
++			lo += v4_load( in + i ) * v4_load( f );
++			lo -= v4_reverse( v4_load( in + 29 - i ) ) * v4_load( f + 32 );
++			hi -= v4_reverse( v4_load( in + 13 - i ) ) * v4_load( f + 16 );
++			hi -= v4_load( in + 16 + i ) * v4_load( f + 48 );
++		}
++		memcpy( output + i, &lo, sizeof( lo ) );
++		memcpy( output + 16 + i, &hi, sizeof( hi ) );
++	}
++	output[ 16 ] = 0;
++	for( j = 0; j < 64*8; j += 64 )
++		output[ 16 ] -= input[ 16 + j ] * s_synthesis_filter[ 48 + j ];
++	return;
++#endif
+ 	memset( output, 0, 32 * sizeof( output[ 0 ] ) );
+ 	for( j = 0; j < 64*8; j += 64 )
+ 	{
+@@ -512,12 +568,12 @@ static void resynthesis( const double *input, double *output )
+ 	}
+ }
+ 
+-static void scale_and_clamp( const double *input, short *output, int step )
++static void scale_and_clamp( const mpeg_real *input, short *output, int step )
+ {
+ 	int i;
+ 	for( i = 0; i < 32; i++ )
+ 	{
+-		double val = input[ i ] * 32768 + 0.5;
++		mpeg_real val = input[ i ] * 32768 + 0.5;
+ 		short cval;
+ 		if( val <= -32768 )
+ 			cval = -32768;
+@@ -535,7 +591,7 @@ static void synthesize( struct mpeg_audio *m, short *output )
+ 	int chan;
+ 	for( chan = 0; chan < m->channel_count; chan++ )
+ 	{
+-		double resynthesis_buffer[ 32 ];
++		mpeg_real resynthesis_buffer[ 32 ];
+ 		idct32( m, m->subbuffer[ chan ], m->audio_buffer[ chan ] + m->audio_buffer_pos[ chan ] );
+ 		resynthesis( m->audio_buffer[ chan ] + m->audio_buffer_pos[ chan ] + 16, resynthesis_buffer );
+ 		scale_and_clamp( resynthesis_buffer, output + chan, m->channel_count );
+@@ -557,7 +613,7 @@ static void decode_layer1( struct mpeg_audio *m, short *output, int *output_samp
+ 	{
+ 		for( band = 0; band < m->total_bands; band++ )
+ 		{
+-			double val = 0;
++			mpeg_real val = 0;
+ 			for( chan = 0; chan < m->channel_count; chan++ )
+ 			{
+ 				if( ( band < m->joint_bands || !chan ) && m->band_param[ chan ][ band ] )
+@@ -666,7 +722,7 @@ static void build_amplitudes( struct mpeg_audio *m )
+ 
+ static void read_band_value_triplet( struct mpeg_audio *m, int chan, int band )
+ {
+-	double buffer[ 3 ], scale;
++	mpeg_real buffer[ 3 ], scale;
+ 	int band_idx = m->band_param[ chan ][ band ];
+ 	const struct mpeg_band_info *bi;
+ 
+@@ -716,7 +772,7 @@ static void build_next_segments( struct mpeg_audio *m, int step )
+ 	{
+ 		for( chan = 0; chan < m->channel_count; chan++ )
+ 		{
+-			double amp;
++			mpeg_real amp;
+ 			read_band_value_triplet( m, chan, band );
+ 			amp = m->amp_values[ chan ][ step ][ band ];
+ 			m->bdata[ chan ][ 0 ][ band ] *= amp;
+@@ -735,7 +791,7 @@ static void build_next_segments( struct mpeg_audio *m, int step )
+ 
+ 		for( chan = 0; chan < m->channel_count; chan++ )
+ 		{
+-			double amp = m->amp_values[ chan ][ step ][ band ];
++			mpeg_real amp = m->amp_values[ chan ][ step ][ band ];
+ 			m->bdata[ chan ][ 0 ][ band ] *= amp;
+ 			m->bdata[ chan ][ 1 ][ band ] *= amp;
+ 			m->bdata[ chan ][ 2 ][ band ] *= amp;
+diff --git a/src/sound/mpeg_audio.h b/src/sound/mpeg_audio.h
+index 16dfeb3..8e28fdd 100644
+--- a/src/sound/mpeg_audio.h
++++ b/src/sound/mpeg_audio.h
+@@ -16,6 +16,14 @@
+ #define MPEG_AUDIO_L2	2
+ #define MPEG_AUDIO_AMM	16	/* Yamaha AMM: incompatible with L2 and L2.5 */
+ 
++/* MPEG_AUDIO_FLOAT: single precision, for hosts with fast float vectors only
++   (the samples differ by their last bit at times) */
++#ifdef MPEG_AUDIO_FLOAT
++typedef float mpeg_real;
++#else
++typedef double mpeg_real;
++#endif
++
+ struct mpeg_audio
+ {
+ 	const unsigned char *base;
+@@ -26,12 +34,12 @@ struct mpeg_audio
+ 	int band_param[2][32];
+ 	int scfsi[2][32];
+ 	int scf[2][3][32];
+-	double amp_values[2][3][32];
+-	double bdata[2][3][32];
+-	double subbuffer[2][32];
+-	double audio_buffer[2][32*32];	/* synthesis history: part of the state */
++	mpeg_real amp_values[2][3][32];
++	mpeg_real bdata[2][3][32];
++	mpeg_real subbuffer[2][32];
++	mpeg_real audio_buffer[2][32*32];	/* synthesis history: part of the state */
+ 	int audio_buffer_pos[2];
+-	double cos_cache[32][32];
++	mpeg_real cos_cache[32][32];
+ 	int current_pos, current_limit;
+ 	jmp_buf limit_hit;
+ };
 diff --git a/src/sound/ymz770.c b/src/sound/ymz770.c
-index 6771fe0..306a285 100644
+index 6771fe0..6f930f9 100644
 --- a/src/sound/ymz770.c
 +++ b/src/sound/ymz770.c
 @@ -20,6 +20,7 @@
@@ -1159,8 +1441,20 @@ index 6771fe0..306a285 100644
  }
  
  static void internal_reg_write(UINT8 reg, UINT8 data)
+@@ -381,7 +384,11 @@ static void ymz770_save_state(void)
+ 		state_save_register_INT32("ymz770_ch", i, "atbl", &c->atbl, 1);
+ 		state_save_register_INT32("ymz770_ch", i, "pptr", &c->pptr, 1);
+ 		/* the synthesis history of the decoder */
++#ifdef MPEG_AUDIO_FLOAT
++		state_save_register_float("ymz770_ch", i, "audio_buffer", &c->decoder.audio_buffer[0][0], 2 * 32 * 32);
++#else
+ 		state_save_register_double("ymz770_ch", i, "audio_buffer", &c->decoder.audio_buffer[0][0], 2 * 32 * 32);
++#endif
+ 		state_save_register_int("ymz770_ch", i, "audio_buffer_pos0", &c->decoder.audio_buffer_pos[0]);
+ 		state_save_register_int("ymz770_ch", i, "audio_buffer_pos1", &c->decoder.audio_buffer_pos[1]);
+ 	}
 diff --git a/src/vidhrdw/cv1k_vidhrdw.c b/src/vidhrdw/cv1k_vidhrdw.c
-index 05d0c1d..ca5bddf 100644
+index 05d0c1d..6e0abe0 100644
 --- a/src/vidhrdw/cv1k_vidhrdw.c
 +++ b/src/vidhrdw/cv1k_vidhrdw.c
 @@ -24,6 +24,7 @@
@@ -1259,7 +1553,7 @@ index 05d0c1d..ca5bddf 100644
  /* the timing pass (gfx_create_shadow_copy of MAME) */
  static void gfx_create_timing(void)
  {
-@@ -801,6 +802,503 @@ static void gfx_exec(void)
+@@ -801,6 +802,697 @@ static void gfx_exec(void)
  	}
  }
  
@@ -1268,10 +1562,13 @@ index 05d0c1d..ca5bddf 100644
 +	horizontal bands, while the CPU goes on. A band draws its part of the
 +	list clipped to its rows, so the order is kept everywhere. The list is
 +	cut into steps where a source may have been drawn by the step itself:
-+	a step starts when the previous one is complete.
++	a step starts when the previous one is complete. A draw that moves
++	each row to the same row doesn't need it: a band has the row's whole
++	history. The small draws that do need it, often one for each line of the
++	screen (the waves of the bosses), share a step of one band.
 +	The uploads are done when the list is copied, before any draw: right as
-+	long as no draw before them touches the same place (else those are
-+	drawn first).
++	long as no draw before them touches the same place. From the first one
++	that does, they are copied and done by a worker, as a step in the list.
 +	One list at a time: whatever needs the VRAM waits for it.
 +***************************************************************************/
 +
@@ -1287,6 +1584,7 @@ index 05d0c1d..ca5bddf 100644
 +	UINT16 w[DRAW_WORDS];
 +	UINT16 clip;
 +	INT16 y0, y1;				/* rows drawn, clipped */
++	UINT32 data;				/* an upload: its place in job_data, plus 1 */
 +} cv1k_op;
 +
 +static sthread_t *worker[WORKERS];
@@ -1299,8 +1597,18 @@ index 05d0c1d..ca5bddf 100644
 +static cv1k_rect job_area;								/* and what it draws */
 +static cv1k_op *job_op;
 +static int job_ops, job_op_max;
++#ifdef CV1K_PROFILE
++static unsigned int prof_steps_max;
++#endif
 +static cv1k_rect job_clip[2];
++#ifdef CV1K_PROFILE
++static cv1k_op prof_dump[400];
++static int prof_dump_n;
++#endif
 +static cv1k_rect job_box;		/* all that the list draws */
++static cv1k_rect job_upload_box;	/* and uploads, when a worker does it */
++static UINT16 *job_data;
++static UINT32 job_data_used, job_data_max;
 +
 +#define STEPS			256
 +static struct { int first, end, bands; cv1k_rect box; } job_list[STEPS];
@@ -1314,6 +1622,15 @@ index 05d0c1d..ca5bddf 100644
 +	job_area = job_list[n].box;
 +	job_bands = job_left = job_list[n].bands;
 +	job_next = 0;
++}
++
++static void job_upload(const cv1k_op *op)
++{
++	const UINT32 cols = op->w[6], rows = op->w[7];
++	const UINT16 *src = &job_data[op->data - 1];
++	UINT32 y;
++	for (y = 0; y < rows; y++, src += cols)
++		memcpy(&cv1k_vram[((op->w[5] + y) & (VRAM_H - 1)) * VRAM_W + op->w[4]], src, cols * sizeof(UINT16));
 +}
 +
 +static void job_band(int band)
@@ -1333,8 +1650,32 @@ index 05d0c1d..ca5bddf 100644
 +	for (i = job_first; i < job_end; i++)
 +	{
 +		const cv1k_op *op = &job_op[i];
-+		if (op->y0 <= bottom && op->y1 >= top)
++		if (op->data)
++			job_upload(op);			/* these steps have one band */
++		else if (op->y0 <= bottom && op->y1 >= top)
 +			gfx_draw_op(op->w, &clip[op->clip]);
++	}
++}
++
++/* takes a band and draws it; under job_lock, released while drawing */
++static void job_take(void)
++{
++	const int band = job_next++;
++	slock_unlock(job_lock);
++	job_band(band);
++	slock_lock(job_lock);
++	if (--job_left == 0)
++	{
++		if (job_step + 1 < job_steps)
++		{
++			job_set_step(job_step + 1);
++			if (job_bands > 1)
++				scond_broadcast(job_start);
++			/* the CPU's thread may be waiting: it draws too */
++			scond_signal(job_done);
++		}
++		else
++			scond_signal(job_done);
 +	}
 +}
 +
@@ -1343,30 +1684,16 @@ index 05d0c1d..ca5bddf 100644
 +	slock_lock(job_lock);
 +	for (;;)
 +	{
-+		int band;
 +		while (!job_quit && job_next >= job_bands)
 +			scond_wait(job_start, job_lock);
 +		if (job_quit)
 +			break;
-+		band = job_next++;
-+		slock_unlock(job_lock);
-+		job_band(band);
-+		slock_lock(job_lock);
-+		if (--job_left == 0)
-+		{
-+			if (job_step + 1 < job_steps)
-+			{
-+				job_set_step(job_step + 1);
-+				if (job_bands > 1)
-+					scond_broadcast(job_start);
-+			}
-+			else
-+				scond_signal(job_done);
-+		}
++		job_take();
 +	}
 +	slock_unlock(job_lock);
 +}
 +
++/* waits for the list, drawing what no worker has started */
 +void cv1k_blitter_sync(void)
 +{
 +	if (!workers)
@@ -1375,7 +1702,12 @@ index 05d0c1d..ca5bddf 100644
 +		PROF_BEGIN(prof);
 +		slock_lock(job_lock);
 +		while (job_left > 0)
-+			scond_wait(job_done, job_lock);
++		{
++			if (job_next < job_bands)
++				job_take();
++			else
++				scond_wait(job_done, job_lock);
++		}
 +		slock_unlock(job_lock);
 +		PROF_END(prof, PROF_WAIT);
 +	}
@@ -1399,6 +1731,9 @@ index 05d0c1d..ca5bddf 100644
 +	if (job_done) scond_free(job_done);
 +	if (job_lock) slock_free(job_lock);
 +	free(job_op);
++	free(job_data);
++	job_data = NULL;
++	job_data_used = job_data_max = 0;
 +	job_start = job_done = NULL;
 +	job_lock = NULL;
 +	job_op = NULL;
@@ -1485,13 +1820,68 @@ index 05d0c1d..ca5bddf 100644
 +	box_clear(from);
 +	box_clear(sources);
 +	box_clear(&job_box);
++	box_clear(&job_upload_box);
++	job_data_used = 0;
++}
++
++/* copies an upload for a worker; 0: no memory */
++static int job_add_upload(UINT32 *addr)
++{
++	UINT32 dst_x, dst_y, dimx, dimy, cols, x, y;
++	UINT16 *dst;
++	cv1k_op *op;
++
++	*addr += 8;
++	dst_x = read_next_word(addr) & 0x1fff;
++	dst_y = read_next_word(addr) & 0x0fff;
++	dimx = (read_next_word(addr) & 0x1fff) + 1;
++	dimy = (read_next_word(addr) & 0x0fff) + 1;
++	cols = VRAM_W - dst_x;
++	if (cols > dimx)
++		cols = dimx;
++
++	if (job_ops >= job_op_max)
++		return 0;
++	if (job_data_used + cols * dimy > job_data_max)
++	{
++		UINT32 max = (job_data_used + cols * dimy) * 2;
++		UINT16 *n;
++		if (max < 0x20000)
++			max = 0x20000;
++		n = (UINT16 *)realloc(job_data, max * sizeof(UINT16));
++		if (!n)
++			return 0;
++		job_data = n;
++		job_data_max = max;
++	}
++	op = &job_op[job_ops++];
++	op->data = job_data_used + 1;
++	op->clip = 0;
++	op->w[4] = dst_x;
++	op->w[5] = dst_y;
++	op->w[6] = cols;
++	op->w[7] = dimy;
++	dst = &job_data[job_data_used];
++	job_data_used += cols * dimy;
++	for (y = 0; y < dimy; y++)
++	{
++		UINT32 a = *addr;
++		for (x = 0; x < cols; x++)
++			*dst++ = read_next_word(&a);
++		*addr += dimx * 2;
++	}
++	if (dst_y + dimy > VRAM_H)
++		box_add(&job_upload_box, dst_x, 0, dst_x + cols - 1, VRAM_H - 1);
++	else
++		box_add(&job_upload_box, dst_x, dst_y, dst_x + cols - 1, dst_y + dimy - 1);
++	return 1;
 +}
 +
 +/* copies the list; 0 when it has to be run at once */
 +static int job_build(void)
 +{
 +	UINT32 addr = gfx_addr_shadowcopy & 0x1fffffff;
-+	int clip = 1, i, first = 0;
++	int clip = 1, i, first = 0, later = 0, uploads = 0, seq = 0, calm = 0;
 +	cv1k_rect box, from, sources;		/* the step: drawn, read; all read */
 +
 +	if (!workers)
@@ -1503,6 +1893,8 @@ index 05d0c1d..ca5bddf 100644
 +	set_clip(1);
 +	job_clip[1] = draw_clip;
 +	box_clear(&job_box);
++	box_clear(&job_upload_box);
++	job_data_used = 0;
 +	box_clear(&box);
 +	box_clear(&from);
 +	box_clear(&sources);
@@ -1522,7 +1914,7 @@ index 05d0c1d..ca5bddf 100644
 +			const int ex = ux + (read_next_word(&a) & 0x1fff);
 +			const int ey = uy + (read_next_word(&a) & 0x0fff);
 +
-+			if (job_ops)
++			if (job_ops && !later)
 +			{
 +				int hit = ey >= VRAM_H;
 +				/* the boxes first, then the draws one by one */
@@ -1539,20 +1931,47 @@ index 05d0c1d..ca5bddf 100644
 +							 ux <= c->max_x && ex >= c->min_x && uy <= c->max_y && ey >= c->min_y))
 +							hit = 1;
 +					}
-+				if (hit)
-+					job_flush(&first, &box, &from, &sources);
++				later = hit;
 +			}
 +			addr -= 2;
++			if (later)
++			{
++				UINT32 a2 = addr;
++				if (job_steps >= STEPS - 3)
++				{
++					{ job_flush(&first, &box, &from, &sources); seq = calm = 0; }
++					uploads = 0;
++				}
++				/* the uploads that follow each other: one step */
++				if (!uploads)
++				{
++					job_close_step(&first, &box, &from, seq);
++					seq = calm = 0;
++				}
++				if (job_add_upload(&a2))
++				{
++					uploads = 1;
++					addr = a2;
++					continue;
++				}
++				{ job_flush(&first, &box, &from, &sources); seq = calm = 0; }
++				uploads = later = 0;
++			}
 +			gfx_upload(&addr);
 +		}
 +		else if (type == 0x1000)
 +		{
 +			const cv1k_rect *c = &job_clip[clip];
 +			cv1k_op *op;
-+			int x0, x1, y0, y1, sx, sy, ex, ey, self;
++			int x0, x1, y0, y1, sx, sy, ex, ey, self, aligned;
 +
++			if (uploads)
++			{
++				job_close_step(&first, &box, &from, 1);
++				uploads = 0;
++			}
 +			if (job_steps >= STEPS - 3)
-+				job_flush(&first, &box, &from, &sources);
++				{ job_flush(&first, &box, &from, &sources); seq = calm = 0; }
 +			if (job_ops >= job_op_max)
 +			{
 +				int max = job_op_max ? job_op_max * 2 : 4096;
@@ -1562,7 +1981,7 @@ index 05d0c1d..ca5bddf 100644
 +					/* one at a time then (none at all: no list was started) */
 +					if (!job_op_max)
 +						return 0;
-+					job_flush(&first, &box, &from, &sources);
++					{ job_flush(&first, &box, &from, &sources); seq = calm = 0; }
 +					n = job_op;
 +					max = job_op_max;
 +				}
@@ -1570,6 +1989,7 @@ index 05d0c1d..ca5bddf 100644
 +				job_op_max = max;
 +			}
 +			op = &job_op[job_ops];
++			op->data = 0;
 +			op->w[0] = data;
 +			for (i = 1; i < DRAW_WORDS; i++)
 +				op->w[i] = read_next_word(&addr);
@@ -1592,6 +2012,7 @@ index 05d0c1d..ca5bddf 100644
 +			sy = op->w[3] & 0x0fff;
 +			ex = sx + (op->w[6] & 0x1fff);
 +			ey = sy + (op->w[7] & 0x0fff);
++			aligned = sy == (INT16)op->w[5] && !(op->w[0] & 0x0400) && ex < VRAM_W && ey < VRAM_H;
 +			if (ex >= VRAM_W)
 +			{
 +				/* past the right edge: not drawn, or from the next row */
@@ -1604,25 +2025,56 @@ index 05d0c1d..ca5bddf 100644
 +				sy = 0;
 +				ey = VRAM_H - 1;
 +			}
-+			/* reads what this step draws, or draws what it reads: a new
-+			   step; does it to itself: alone */
 +			self = !(x0 > ex || x1 < sx || y0 > ey || y1 < sy);
-+			if ((self || box_hit(&box, sx, sy, ex, ey) || box_hit(&from, x0, y0, x1, y1)) && !job_close_step(&first, &box, &from, 0))
-+				return 0;			/* can't be: room was made above */
++			{
++				const int small = (op->w[7] & 0x0fff) < 4 || ((op->w[6] & 0x1fff) + 1) * ((op->w[7] & 0x0fff) + 1) <= 1024;
++				/* reads what this step draws, or draws what it reads */
++				const int bad = !aligned && (self || box_hit(&box, sx, sy, ex, ey) || box_hit(&from, x0, y0, x1, y1));
++
++				if (seq)
++				{
++					calm = bad ? 0 : calm + 1;
++					if (!small || calm >= 8)
++					{
++						if (!job_close_step(&first, &box, &from, 1))
++							return 0;		/* can't be: room was made above */
++						seq = calm = 0;
++						if (self && !aligned)
++							seq = 1;
++					}
++				}
++				else if (bad)
++				{
++					if (!job_close_step(&first, &box, &from, 0))
++						return 0;
++					/* against what was before only: the bands are right again */
++					if (small || self)
++						seq = 1;
++				}
++			}
 +			box_add(&box, x0, y0, x1, y1);
 +			box_add(&job_box, x0, y0, x1, y1);
-+			box_add(&from, sx, sy, ex, ey);
++			/* what writes the rows of an aligned source later is in its band */
++			if (!aligned)
++				box_add(&from, sx, sy, ex, ey);
 +			box_add(&sources, sx, sy, ex, ey);
 +			job_ops++;
-+			if (self && !job_close_step(&first, &box, &from, 1))
-+				return 0;
 +		}
 +		else
 +			break;
 +	}
-+	if (!job_close_step(&first, &box, &from, 0))
++	if (!job_close_step(&first, &box, &from, uploads || seq))
 +		return 0;
 +
++#ifdef CV1K_PROFILE
++	/* keeps the list with the most steps */
++	if (job_steps > (int)prof_steps_max)
++	{
++		prof_steps_max = job_steps;
++		prof_dump_n = job_ops < 400 ? job_ops : 400;
++		memcpy(prof_dump, job_op, prof_dump_n * sizeof(cv1k_op));
++	}
++#endif
 +	job_submit();
 +	return 1;
 +}
@@ -1633,7 +2085,7 @@ index 05d0c1d..ca5bddf 100644
 +	if (!workers)
 +		return;
 +	if (sx + 320 <= VRAM_W && sy + 240 <= VRAM_H &&
-+		(sx > job_box.max_x || sx + 319 < job_box.min_x || sy > job_box.max_y || sy + 239 < job_box.min_y))
++		!box_hit(&job_box, sx, sy, sx + 319, sy + 239) && !box_hit(&job_upload_box, sx, sy, sx + 319, sy + 239))
 +		return;
 +	cv1k_blitter_sync();
 +}
@@ -1644,6 +2096,7 @@ index 05d0c1d..ca5bddf 100644
 +	if (!job_build())
 +	{
 +		box_clear(&job_box);
++		box_clear(&job_upload_box);
 +		gfx_exec();
 +	}
 +}
@@ -1663,11 +2116,12 @@ index 05d0c1d..ca5bddf 100644
 +#define PROF_FRAMES		120
 +#define PROF_LINES		2000
 +unsigned int cv1k_prof_ns[PROF_N];
-+unsigned int cv1k_prof_slow_r, cv1k_prof_slow_w, cv1k_prof_step, cv1k_prof_blocks, cv1k_prof_compiled, cv1k_prof_interp, cv1k_prof_poll, cv1k_prof_skip, cv1k_prof_direct;
++unsigned int cv1k_prof_slow_r, cv1k_prof_slow_w, cv1k_prof_step, cv1k_prof_blocks, cv1k_prof_compiled, cv1k_prof_interp, cv1k_prof_poll, cv1k_prof_skip, cv1k_prof_direct, cv1k_prof_code, cv1k_prof_flush;
 +unsigned int cv1k_prof_op[0x10000 >> 4], cv1k_prof_area[9], cv1k_prof_low[0x1000];
-+static unsigned int prof_line[PROF_LINES][PROF_N + 12];
++static unsigned int prof_line[PROF_LINES][PROF_N + 20];
 +static int prof_lines, prof_frames;
-+static unsigned int prof_start;
++static unsigned int prof_start, prof_last, prof_worst, prof_late, prof_worst_cpu, prof_worst_sound, prof_worst_comp;
++static unsigned int prof_cpu0, prof_sound0, prof_comp0;
 +
 +static void prof_reset(void)
 +{
@@ -1677,6 +2131,8 @@ index 05d0c1d..ca5bddf 100644
 +	memset(cv1k_prof_low, 0, sizeof(cv1k_prof_low));
 +	cv1k_prof_slow_r = cv1k_prof_slow_w = cv1k_prof_step = cv1k_prof_blocks = cv1k_prof_compiled = cv1k_prof_interp = cv1k_prof_poll = cv1k_prof_skip = cv1k_prof_direct = 0;
 +	prof_lines = prof_frames = 0;
++	prof_last = prof_worst = prof_late = prof_worst_cpu = prof_worst_sound = prof_worst_comp = 0;
++	prof_cpu0 = prof_sound0 = prof_comp0 = 0;
 +	prof_start = prof_now();
 +}
 +
@@ -1684,9 +2140,27 @@ index 05d0c1d..ca5bddf 100644
 +{
 +	unsigned int *l, now;
 +	int i;
++	now = prof_now();
++	if (prof_last)
++	{
++		const unsigned int t = (now - prof_last) / 1000;
++		if (t > 18500)
++			prof_late++;
++		if (t > prof_worst)
++		{
++			/* what the slowest frame did */
++			prof_worst = t;
++			prof_worst_cpu = (cv1k_prof_ns[PROF_CPU] - prof_cpu0) / 1000;
++			prof_worst_sound = (cv1k_prof_ns[PROF_SOUND] - prof_sound0) / 1000;
++			prof_worst_comp = cv1k_prof_compiled - prof_comp0;
++		}
++	}
++	prof_last = now;
++	prof_cpu0 = cv1k_prof_ns[PROF_CPU];
++	prof_sound0 = cv1k_prof_ns[PROF_SOUND];
++	prof_comp0 = cv1k_prof_compiled;
 +	if (++prof_frames < PROF_FRAMES)
 +		return;
-+	now = prof_now();
 +	if (prof_lines < PROF_LINES)
 +	{
 +		l = prof_line[prof_lines++];
@@ -1703,6 +2177,14 @@ index 05d0c1d..ca5bddf 100644
 +		l[8] = cv1k_prof_poll / PROF_FRAMES;
 +		l[9] = cv1k_prof_skip / PROF_FRAMES;
 +		l[10] = cv1k_prof_direct;
++		l[11] = prof_late;
++		l[12] = prof_worst;
++		l[13] = prof_worst_cpu;
++		l[14] = prof_worst_sound;
++		l[15] = prof_worst_comp;
++		l[16] = cv1k_prof_code;
++		l[17] = cv1k_prof_flush;
++		l[18] = prof_steps_max;
 +#if defined(CV1K_THREADED) && defined(HAVE_THREADS)
 +		l[6] = job_ops;
 +		l[7] = job_steps;
@@ -1711,6 +2193,8 @@ index 05d0c1d..ca5bddf 100644
 +	memset(cv1k_prof_ns, 0, sizeof(cv1k_prof_ns));
 +	cv1k_prof_slow_r = cv1k_prof_slow_w = cv1k_prof_step = cv1k_prof_blocks = cv1k_prof_compiled = cv1k_prof_interp = cv1k_prof_poll = cv1k_prof_skip = cv1k_prof_direct = 0;
 +	prof_frames = 0;
++	prof_worst = prof_late = prof_worst_cpu = prof_worst_sound = prof_worst_comp = 0;
++	prof_cpu0 = prof_sound0 = prof_comp0 = 0;
 +	prof_start = prof_now();
 +}
 +
@@ -1720,10 +2204,10 @@ index 05d0c1d..ca5bddf 100644
 +	int i, j;
 +	if (!f)
 +		return;
-+	fprintf(f, "image cpu liste attente son video (us) | lectures ecritures pas blocs compiles interp sprites etapes | sondages sautes directs\n");
++	fprintf(f, "image cpu liste attente son video (us) | lectures ecritures pas blocs compiles interp sprites etapes | sondages sautes directs | tardives pire: image cpu son compiles | code_ko vidages etapes_max\n");
 +	for (i = 0; i < prof_lines; i++)
 +	{
-+		for (j = 0; j < PROF_N + 12; j++)
++		for (j = 0; j < PROF_N + 20; j++)
 +			fprintf(f, "%u ", prof_line[i][j]);
 +		fprintf(f, "\n");
 +	}
@@ -1740,6 +2224,10 @@ index 05d0c1d..ca5bddf 100644
 +		fprintf(f, "%04x %u\n", best * 4, cv1k_prof_low[best]);
 +		cv1k_prof_low[best] = 0;
 +	}
++	fprintf(f, "liste la plus coupee (attr srcx srcy dstx dsty l h donnees) :\n");
++	for (i = 0; i < prof_dump_n; i++)
++		fprintf(f, "%04x %u %u %d %d %u %u %u\n", prof_dump[i].w[0], prof_dump[i].w[2], prof_dump[i].w[3],
++				(INT16)prof_dump[i].w[4], (INT16)prof_dump[i].w[5], prof_dump[i].w[6] + 1u, prof_dump[i].w[7] + 1u, prof_dump[i].data);
 +	fprintf(f, "instructions pas a pas :\n");
 +	for (i = 0; i < 24; i++)
 +	{
@@ -1763,7 +2251,7 @@ index 05d0c1d..ca5bddf 100644
  static void blitter_delay_callback(int param)
  {
  	blitter_busy = 0;
-@@ -810,6 +1308,7 @@ static void gfx_exec_w(data32_t data, data32_t mem_mask)
+@@ -810,6 +1502,7 @@ static void gfx_exec_w(data32_t data, data32_t mem_mask)
  {
  	if (ACCESSING_LSB32 && (data & 1))
  	{
@@ -1771,7 +2259,7 @@ index 05d0c1d..ca5bddf 100644
  		gfx_clip_x_shadowcopy = gfx_clip_x;
  		gfx_clip_y_shadowcopy = gfx_clip_y;
  
-@@ -824,7 +1323,8 @@ static void gfx_exec_w(data32_t data, data32_t mem_mask)
+@@ -824,7 +1517,8 @@ static void gfx_exec_w(data32_t data, data32_t mem_mask)
  		timer_adjust(blitter_delay_timer, TIME_IN_NSEC(blit_delay_ns), 0, 0);
  
  		gfx_addr_shadowcopy = gfx_addr;
@@ -1781,7 +2269,7 @@ index 05d0c1d..ca5bddf 100644
  	}
  }
  
-@@ -839,7 +1339,26 @@ READ32_HANDLER( cv1k_blitter_r )
+@@ -839,7 +1533,26 @@ READ32_HANDLER( cv1k_blitter_r )
  	switch (offset * 4)
  	{
  		case 0x10:
@@ -1809,7 +2297,7 @@ index 05d0c1d..ca5bddf 100644
  		case 0x24:
  		case 0x28:
  			return 0xffffffff;
-@@ -930,6 +1449,8 @@ VIDEO_START( cv1k )
+@@ -930,6 +1643,8 @@ VIDEO_START( cv1k )
  	firmware_port = 0;
  	firmware_checksum = 0;
  	set_clip(0);
@@ -1818,7 +2306,7 @@ index 05d0c1d..ca5bddf 100644
  
  	state_save_register_UINT16("cv1k_blit", 0, "vram", cv1k_vram, VRAM_W * VRAM_H);
  	state_save_register_UINT32("cv1k_blit", 0, "gfx_addr", &gfx_addr, 1);
-@@ -949,12 +1470,20 @@ VIDEO_START( cv1k )
+@@ -949,12 +1664,20 @@ VIDEO_START( cv1k )
  	return 0;
  }
  
@@ -1839,7 +2327,7 @@ index 05d0c1d..ca5bddf 100644
  	for (y = cliprect->min_y; y <= cliprect->max_y; y++)
  	{
  		UINT16 *dst = (UINT16 *)bitmap->line[y];
-@@ -983,4 +1512,6 @@ VIDEO_UPDATE( cv1k )
+@@ -983,4 +1706,6 @@ VIDEO_UPDATE( cv1k )
  				*d++ = *s++ & 0x7fff;
  		}
  	}

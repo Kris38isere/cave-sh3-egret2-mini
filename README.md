@@ -9,11 +9,16 @@ playable with the acm-cfw Batocera v36 build.
 
 | Deathsmiles, on one Egret II mini | Before | Now |
 |---|---|---|
-| in game, average | 13-15 fps | **55-60 fps** |
-| worst moments | not measured | 45 fps, rarely |
+| first level and its boss, average | 13-15 fps | **about 60 fps** |
+| lava level (the heaviest tried), average | not measured | **54 fps** |
+| lava level, heaviest moments (2 s average) | not measured | 46 fps |
 | title screen | not measured | **60 fps** |
 
-Full speed is 60. The other games tried start and run, but have not been
+Full speed is 60. In the heaviest moments the game slows down and the sound may
+crackle: the console has no power left there. This version was played from start
+to credits without a crash.
+
+The other games tried start and run, but have not been
 measured yet: your numbers are welcome.
 
 > **No ROMs are included. Please do not ask for them or post links.**
@@ -120,6 +125,8 @@ has to imitate both, with a small 4-core processor.
    the drawing was finished. That wait is now skipped.
 4. **Smaller translated code.** The game's code is translated for the
    console's processor. Once compact, it fits its small cache memories.
+5. **Lighter sound.** The music is decoded four numbers at a time, with a
+   difference too small to be heard.
 
 At each start the script checks that the core loads, puts it over the original
 one until the next restart, and asks the processor to stay at its normal
@@ -136,6 +143,9 @@ Options of `source/cave-sh3-turbo.patch`, all off unless defined at build time:
   compact code in the SH-3 recompiler.
 - `CV1K_THREADED`: the blitter draws in horizontal bands on 3 worker threads.
 - `CV1K_SKIP_POLL`: skips the busy loop on the blitter status.
+- `MPEG_AUDIO_FLOAT`: single precision, vectorized AMM/MPEG audio decoder
+  (at most 1 LSB from the double precision one in our test; needs clang or
+  GCC 12+; changes the save state format).
 - `CV1K_PROFILE`: timing log for tuning (not in this binary).
 
 **Trade-off: it is not cycle accurate.** The original slowdown may differ from
@@ -156,7 +166,7 @@ Source: https://github.com/libretro/mame2003-plus-libretro, commit
     git checkout a2552c12945dcf45c6a85c0f322441bd3d895df3
     git apply ../source/cave-sh3-turbo.patch
     make platform=classic_armv7_a7 CC=arm-linux-gnueabihf-gcc CXX=arm-linux-gnueabihf-g++ \
-         PLATCFLAGS="-DSH3_TURBO -DCV1K_THREADED -DCV1K_SKIP_POLL"
+         PLATCFLAGS="-DSH3_TURBO -DCV1K_THREADED -DCV1K_SKIP_POLL -DMPEG_AUDIO_FLOAT"
 
 The binary here was built with clang 18 and an old glibc sysroot; the GCC
 command above has not been tried. Rename the result to

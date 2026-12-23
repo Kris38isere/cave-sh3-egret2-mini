@@ -26,7 +26,7 @@ LOG=$U/resultat_coeur.txt
     echo "ECHEC : activation impossible (ancien coeur conserve)."
   fi
 
-  echo "Version du coeur : turbo 5 finale"
+  echo "Version du coeur : 1.0"
   echo "--- Processeur (vitesse maximale demandee, annulee au redemarrage)"
   for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
     [ -w "$g" ] && echo performance > "$g"

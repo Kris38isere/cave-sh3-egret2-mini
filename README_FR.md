@@ -9,12 +9,16 @@ jouables avec le Batocera v36 d'acm-cfw.
 
 | Deathsmiles, sur une Egret II mini | Avant | Maintenant |
 |---|---|---|
-| en jeu, moyenne | 13 à 15 images/s | **55 à 60 images/s** |
-| pires moments | non mesuré | 45, rarement |
+| premier niveau et son boss, moyenne | 13 à 15 images/s | **environ 60 images/s** |
+| niveau de la lave (le plus lourd essayé), moyenne | non mesuré | **54 images/s** |
+| niveau de la lave, moments les plus chargés (moyenne sur 2 s) | non mesuré | 46 images/s |
 | écran titre | non mesuré | **60 images/s** |
 
-La pleine vitesse est de 60. Les autres jeux essayés se lancent et tournent,
-mais n'ont pas encore été mesurés : vos chiffres sont les bienvenus.
+La pleine vitesse est de 60. Dans les moments les plus chargés, le jeu ralentit
+et le son peut grésiller : la console n'a plus de puissance en réserve. Cette
+version a été jouée du début au générique de fin sans plantage.
+
+Les autres jeux essayés se lancent et tournent, mais n'ont pas encore été mesurés : vos chiffres sont les bienvenus.
 
 > **Aucune ROM n'est incluse. Merci de ne pas en demander ni de poster de liens.**
 
@@ -126,6 +130,8 @@ console doit imiter les deux, avec un petit processeur à 4 coeurs.
 4. **Un code traduit plus petit.** Le code du jeu est traduit pour le
    processeur de la console. Plus compact, il tient mieux dans ses petites
    mémoires cache.
+5. **Un son plus léger.** La musique est décodée quatre nombres à la fois, avec
+   une différence trop petite pour être entendue.
 
 À chaque démarrage, le script vérifie que le coeur se charge, le met à la place
 de celui d'origine jusqu'au prochain redémarrage, et demande au processeur de
