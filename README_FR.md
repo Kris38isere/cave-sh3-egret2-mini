@@ -11,14 +11,20 @@ jouables avec le Batocera v36 d'acm-cfw.
 |---|---|---|
 | premier niveau et son boss, moyenne | 13 à 15 images/s | **environ 60 images/s** |
 | niveau de la lave (le plus lourd essayé), moyenne | non mesuré | **54 images/s** |
-| niveau de la lave, moments les plus chargés (moyenne sur 2 s) | non mesuré | 46 images/s |
+| niveau de la lave, écran rempli de tirs et d'ennemis (moyenne sur 2 s) | non mesuré | 46 images/s |
 | écran titre | non mesuré | **60 images/s** |
 
-La pleine vitesse est de 60. Dans les moments les plus chargés, le jeu ralentit
-et le son peut grésiller : la console n'a plus de puissance en réserve. Cette
+La pleine vitesse est de 60. Quand l'écran est rempli de tirs, d'ennemis et
+d'explosions, le jeu ralentit et le son peut grésiller : la console n'a plus de puissance en réserve. Cette
 version a été jouée du début au générique de fin sans plantage.
 
-Les autres jeux essayés se lancent et tournent, mais n'ont pas encore été mesurés : vos chiffres sont les bienvenus.
+**Les autres jeux.** Ces 12 jeux ont aussi été essayés sur la console, et tous
+tournent bien : Akai Katana, DoDonPachi Dai-Fukkatsu 1.5, Deathsmiles MegaBlack
+Label, Espgaluda II, Ibara, Ibara Kuro Black Label, Muchi Muchi Pork!,
+Mushihime-Sama, Mushihime-Sama Futari 1.5, Futari Black Label, Puzzle!
+Mushihime-Tama et Pink Sweets. Il y a de légers ralentissements quand l'écran se
+remplit de tirs, d'ennemis et d'explosions, surtout pendant les boss. C'est un
+ressenti en jouant, pas une mesure : vos chiffres sont les bienvenus.
 
 > **Aucune ROM n'est incluse. Merci de ne pas en demander ni de poster de liens.**
 

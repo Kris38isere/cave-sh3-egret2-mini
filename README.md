@@ -11,15 +11,20 @@ playable with the acm-cfw Batocera v36 build.
 |---|---|---|
 | first level and its boss, average | 13-15 fps | **about 60 fps** |
 | lava level (the heaviest tried), average | not measured | **54 fps** |
-| lava level, heaviest moments (2 s average) | not measured | 46 fps |
+| lava level, screen full of bullets and enemies (2 s average) | not measured | 46 fps |
 | title screen | not measured | **60 fps** |
 
-Full speed is 60. In the heaviest moments the game slows down and the sound may
-crackle: the console has no power left there. This version was played from start
+Full speed is 60. When the screen is full of bullets, enemies and
+explosions, the game slows down and the sound may crackle: the console has no power left there. This version was played from start
 to credits without a crash.
 
-The other games tried start and run, but have not been
-measured yet: your numbers are welcome.
+**Other games.** These 12 were also tried on the console, and all of them run
+well: Akai Katana, DoDonPachi Dai-Fukkatsu 1.5, Deathsmiles MegaBlack Label,
+Espgaluda II, Ibara, Ibara Kuro Black Label, Muchi Muchi Pork!, Mushihime-Sama,
+Mushihime-Sama Futari 1.5, Futari Black Label, Puzzle! Mushihime-Tama and Pink
+Sweets. There are slight slowdowns when the screen fills up with bullets, enemies
+and explosions, mostly on bosses. This is how they felt in play, not a
+measurement: your numbers are welcome.
 
 > **No ROMs are included. Please do not ask for them or post links.**
 
